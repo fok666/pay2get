@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Pay-to-Download — Admin</title>
+  <link rel="stylesheet" href="/assets/styles.css" />
+  <script src="/admin/config.js"></script>
+</head>
+<body>
+  <div class="admin-wrap">
+    <header class="site-header" style="text-align:left; padding-left:0;">
+      <h1>Admin — Offers</h1>
+      <p id="auth-status">Checking session…</p>
+      <button id="signout-btn" class="button hidden">Sign out</button>
+    </header>
+
+    <section id="admin-app" class="hidden">
+      <h2>Create / edit offer</h2>
+      <form id="offer-form" class="admin-form">
+        <input type="hidden" id="offerId" />
+        <input type="text" id="title" placeholder="Title" required />
+        <textarea id="description" placeholder="Description" rows="3"></textarea>
+        <input type="text" id="priceValue" placeholder="Price (e.g. 9.99)" required />
+        <input type="text" id="priceCurrency" placeholder="Currency (e.g. USD)" value="USD" required />
+        <div>
+          <label>Content file (PDF etc.): <input type="file" id="file-input" /></label>
+          <p id="upload-status" class="hidden"></p>
+        </div>
+        <input type="hidden" id="s3Key" />
+        <label><input type="checkbox" id="active" checked /> Active</label>
+        <div>
+          <button type="submit" class="button">Save offer</button>
+          <button type="button" id="reset-form" class="button" style="background:#334155;color:#e2e8f0;">Clear</button>
+        </div>
+      </form>
+
+      <h2>Offers</h2>
+      <table>
+        <thead>
+          <tr><th>Title</th><th>Price</th><th>Active</th><th>Actions</th></tr>
+        </thead>
+        <tbody id="offers-tbody"></tbody>
+      </table>
+    </section>
+  </div>
+
+  <script src="/admin/app.js"></script>
+</body>
+</html>

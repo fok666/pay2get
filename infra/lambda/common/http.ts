@@ -1,0 +1,43 @@
+import type { APIGatewayProxyResultV2 } from "aws-lambda";
+
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": process.env.ALLOWED_ORIGIN ?? "*",
+  "Access-Control-Allow-Headers": "Content-Type,Authorization",
+  "Access-Control-Allow-Methods": "GET,POST,PUT,DELETE,OPTIONS",
+};
+
+export function json(statusCode: number, body: unknown): APIGatewayProxyResultV2 {
+  return {
+    statusCode,
+    headers: { "Content-Type": "application/json", ...CORS_HEADERS },
+    body: JSON.stringify(body),
+  };
+}
+
+export function badRequest(message: string): APIGatewayProxyResultV2 {
+  return json(400, { message });
+}
+
+export function parseJsonBody<T = Record<string, unknown>>(
+  rawBody: string | undefined
+): { ok: true; data: T } | { ok: false; response: APIGatewayProxyResultV2 } {
+  if (!rawBody || rawBody.trim() === "") {
+    return { ok: true, data: {} as T };
+  }
+  try {
+    const data = JSON.parse(rawBody) as T;
+    return { ok: true, data };
+  } catch {
+    return { ok: false, response: badRequest("Invalid JSON in request body") };
+  }
+}
+
+export function notFound(message = "Not found"): APIGatewayProxyResultV2 {
+  return json(404, { message });
+}
+
+export function serverError(err: unknown): APIGatewayProxyResultV2 {
+  console.error(err);
+  return json(500, { message: "Internal server error" });
+}
+

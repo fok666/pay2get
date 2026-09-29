@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Pay-to-Download</title>
+  <link rel="stylesheet" href="/assets/styles.css" />
+  <script src="/config.js"></script>
+</head>
+<body>
+  <header class="site-header">
+    <h1>Digital Downloads</h1>
+    <p>Buy instant access to PDFs and other files via PayPal.</p>
+  </header>
+
+  <main id="offers" class="offers-grid">
+    <p>Loading offers…</p>
+  </main>
+
+  <div id="modal" class="modal hidden">
+    <div class="modal-content">
+      <button id="modal-close" class="modal-close">&times;</button>
+      <h2 id="modal-title"></h2>
+      <p id="modal-description"></p>
+      <p id="modal-price" class="price"></p>
+      <div id="paypal-button-container"></div>
+      <div id="download-result" class="hidden">
+        <p>✅ Payment successful! Your download is ready:</p>
+        <a id="download-link" class="button" target="_blank" rel="noopener">Download file</a>
+      </div>
+      <p id="payment-error" class="error hidden"></p>
+    </div>
+  </div>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>

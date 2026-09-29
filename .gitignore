@@ -1,0 +1,10 @@
+node_modules/
+cdk.out/
+.cdk.staging/
+dist/
+build/
+*.log
+.DS_Store
+Thumbs.db
+*.local.js
+
