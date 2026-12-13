@@ -1,130 +1,170 @@
 import type { APIGatewayProxyHandlerV2 } from "aws-lambda";
-import { GetCommand, PutCommand } from "@aws-sdk/lib-dynamodb";
-import { ddb, OFFERS_TABLE, ORDERS_TABLE } from "../common/ddb";
-import { payPalFetch } from "../common/paypal";
+import { GetCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { ddb, ORDERS_TABLE } from "../common/ddb";
 import { badRequest, json, notFound, parseJsonBody, serverError } from "../common/http";
-import type { Offer, OrderRecord } from "../common/types";
+import { amountsMatch, isValidOrderId } from "../common/money";
+import type { PaymentProvider } from "../common/payment-provider";
+import { defaultPayPalProvider, PaymentProviderError } from "../common/paypal";
+import type { OrderRecord } from "../common/types";
 
-const ORDER_RETENTION_SECONDS = 60 * 60 * 24 * 30; // 30 days; DynamoDB TTL purges the record after
-
-interface PayPalOrderResponse {
-  id: string;
-  status: string;
-  purchase_units?: Array<{
-    reference_id?: string;
-    payments?: {
-      captures?: Array<{
-        id?: string;
-        status: string;
-        amount: { value: string; currency_code: string };
-      }>;
-    };
-  }>;
-  payer?: { email_address?: string };
+export interface CaptureOrderDeps {
+  ddbClient?: Pick<typeof ddb, "send">;
+  ordersTable?: string;
+  paymentProvider?: Pick<PaymentProvider, "captureOrder">;
+  publicApiBaseUrl?: string;
+  orderRetentionDays?: number;
+  nowFn?: () => number;
+  onOrderCompleted?: (order: OrderRecord) => Promise<void>;
 }
 
-export const handler: APIGatewayProxyHandlerV2 = async (event) => {
-  try {
-    const parseResult = parseJsonBody<{ orderId?: string }>(event.body);
-    if (!parseResult.ok) return parseResult.response;
-    const paypalOrderId = parseResult.data.orderId;
-    if (!paypalOrderId) return badRequest("orderId is required");
+export function createHandler(deps: CaptureOrderDeps = {}): APIGatewayProxyHandlerV2 {
+  const client = deps.ddbClient ?? ddb;
+  const paymentProvider = deps.paymentProvider ?? defaultPayPalProvider;
+  const nowFn = deps.nowFn ?? (() => Date.now());
 
-    // 1. Idempotency Check: if this order is already COMPLETED in DynamoDB, return immediately
-    const existingOrderRes = await ddb.send(
-      new GetCommand({ TableName: ORDERS_TABLE, Key: { orderId: paypalOrderId } })
-    );
-    const existingOrder = existingOrderRes.Item as OrderRecord | undefined;
+  return async (event) => {
+    try {
+      const parseResult = parseJsonBody<{ orderId?: unknown }>(event.body);
+      if (!parseResult.ok) return parseResult.response;
+      const paypalOrderId = parseResult.data.orderId;
+      if (!isValidOrderId(paypalOrderId)) {
+        return badRequest("Valid orderId is required");
+      }
 
-    const requestHost = event.headers?.["x-forwarded-host"] ?? event.requestContext.domainName;
-    const requestProto = event.headers?.["x-forwarded-proto"] ?? "https";
-    const downloadBase = process.env.API_BASE_URL || `${requestProto}://${requestHost}/api`;
+      const ordersTable = deps.ordersTable ?? ORDERS_TABLE;
 
-    if (existingOrder && existingOrder.status === "COMPLETED") {
+      // 1. Verify pre-created order exists before touching the payment provider.
+      const existingOrderRes = await client.send(
+        new GetCommand({ TableName: ordersTable, Key: { orderId: paypalOrderId } })
+      );
+      const existingOrder = existingOrderRes.Item as OrderRecord | undefined;
+      if (!existingOrder) {
+        return notFound("Order not found");
+      }
+
+      const requestHost = event.headers?.["x-forwarded-host"] ?? event.requestContext.domainName;
+      const requestProto = event.headers?.["x-forwarded-proto"] ?? "https";
+      const rawBase =
+        deps.publicApiBaseUrl ||
+        process.env.PUBLIC_API_BASE_URL ||
+        process.env.API_BASE_URL ||
+        `${requestProto}://${requestHost}/api`;
+      const downloadBase = rawBase.replace(/\/+$/, "");
+
+      if (existingOrder.status === "COMPLETED") {
+        return json(200, {
+          orderId: existingOrder.orderId,
+          downloadUrl: `${downloadBase}/download/${existingOrder.orderId}`,
+        });
+      }
+
+      // 2. Capture on payment provider (self-heals on ORDER_ALREADY_CAPTURED).
+      const capture = await paymentProvider.captureOrder(paypalOrderId);
+      if (capture.status !== "COMPLETED") {
+        return json(402, { message: `Payment not completed (status: ${capture.status})` });
+      }
+      if (capture.captureStatus !== "COMPLETED" || !capture.amountValue || !capture.amountCurrency) {
+        return json(402, { message: "Payment verification failed" });
+      }
+
+      // 3. Defense-in-depth: validate captured amount in minor units against locked OrderRecord.
+      if (
+        !amountsMatch(
+          capture.amountValue,
+          capture.amountCurrency,
+          existingOrder.amountValue,
+          existingOrder.amountCurrency
+        )
+      ) {
+        console.error(
+          "Amount mismatch",
+          { value: capture.amountValue, currency: capture.amountCurrency },
+          existingOrder.amountValue,
+          existingOrder.amountCurrency
+        );
+        return json(402, { message: "Payment amount mismatch" });
+      }
+
+      // 4. Transition CREATED -> COMPLETED atomically without resetting downloadCount.
+      const rawDays = deps.orderRetentionDays ?? Number(process.env.ORDER_RETENTION_DAYS ?? "30");
+      const retentionSeconds =
+        (Number.isFinite(rawDays) && rawDays > 0 ? rawDays : 30) * 60 * 60 * 24;
+      const nowMs = nowFn();
+      const completedAt = new Date(nowMs).toISOString();
+      const ttl = Math.floor(nowMs / 1000) + retentionSeconds;
+
+      const setClauses = ["#status = :completed", "completedAt = :completedAt", "#ttl = :ttl"];
+      const exprNames: Record<string, string> = {
+        "#status": "status",
+        "#ttl": "ttl",
+      };
+      const exprValues: Record<string, unknown> = {
+        ":completed": "COMPLETED",
+        ":created": "CREATED",
+        ":completedAt": completedAt,
+        ":ttl": ttl,
+      };
+      if (capture.payerEmail) {
+        setClauses.push("payerEmail = :payerEmail");
+        exprValues[":payerEmail"] = capture.payerEmail;
+      }
+
+      let completedOrder: OrderRecord;
+      try {
+        const updateRes = await client.send(
+          new UpdateCommand({
+            TableName: ordersTable,
+            Key: { orderId: existingOrder.orderId },
+            UpdateExpression: `SET ${setClauses.join(", ")}`,
+            ConditionExpression: "attribute_exists(orderId) AND #status = :created",
+            ExpressionAttributeNames: exprNames,
+            ExpressionAttributeValues: exprValues,
+            ReturnValues: "ALL_NEW",
+          })
+        );
+        completedOrder = (updateRes.Attributes as OrderRecord | undefined) ?? {
+          ...existingOrder,
+          status: "COMPLETED",
+          completedAt,
+          payerEmail: capture.payerEmail ?? existingOrder.payerEmail,
+          ttl,
+        };
+      } catch (err: unknown) {
+        if ((err as { name?: string })?.name === "ConditionalCheckFailedException") {
+          const reRead = await client.send(
+            new GetCommand({ TableName: ordersTable, Key: { orderId: existingOrder.orderId } })
+          );
+          const latest = reRead.Item as OrderRecord | undefined;
+          if (latest && latest.status === "COMPLETED") {
+            return json(200, {
+              orderId: latest.orderId,
+              downloadUrl: `${downloadBase}/download/${latest.orderId}`,
+            });
+          }
+          return notFound("Order not found");
+        }
+        throw err;
+      }
+
+      if (deps.onOrderCompleted) {
+        try {
+          await deps.onOrderCompleted(completedOrder);
+        } catch (hookErr) {
+          console.error("onOrderCompleted hook failed", hookErr);
+        }
+      }
+
       return json(200, {
         orderId: existingOrder.orderId,
         downloadUrl: `${downloadBase}/download/${existingOrder.orderId}`,
       });
-    }
-
-    // 2. Capture on PayPal (with self-healing fallback if already captured)
-    let capture: PayPalOrderResponse | null = null;
-    const captureRes = await payPalFetch(`/v2/checkout/orders/${paypalOrderId}/capture`, {
-      method: "POST",
-    });
-
-    if (captureRes.ok) {
-      capture = (await captureRes.json()) as PayPalOrderResponse;
-    } else {
-      const errorText = await captureRes.text();
-      // Self-healing recovery: if already captured on PayPal due to previous retry/drop,
-      // fetch the existing order status directly instead of failing.
-      if (captureRes.status === 422 || errorText.includes("ORDER_ALREADY_CAPTURED")) {
-        const getRes = await payPalFetch(`/v2/checkout/orders/${paypalOrderId}`);
-        if (getRes.ok) {
-          capture = (await getRes.json()) as PayPalOrderResponse;
-        }
+    } catch (err) {
+      if (err instanceof PaymentProviderError) {
+        return json(err.statusCode, { message: err.message });
       }
-
-      if (!capture) {
-        console.error("PayPal capture failed", captureRes.status, errorText);
-        return json(502, { message: "Payment capture failed" });
-      }
+      return serverError(err);
     }
+  };
+}
 
-    if (capture.status !== "COMPLETED") {
-      return json(402, { message: `Payment not completed (status: ${capture.status})` });
-    }
-
-    const unit = capture.purchase_units?.[0];
-    const offerId = unit?.reference_id ?? existingOrder?.offerId;
-    const paidCapture = unit?.payments?.captures?.[0];
-    if (!offerId || !paidCapture || paidCapture.status !== "COMPLETED") {
-      return json(402, { message: "Payment verification failed" });
-    }
-
-    // 3. Defense-in-depth: Validate captured price against the pre-locked OrderRecord
-    // (fallback to OffersTable if pre-order was not cached)
-    let expectedPrice = existingOrder?.amountValue;
-    let expectedCurrency = existingOrder?.amountCurrency;
-
-    if (!expectedPrice || !expectedCurrency) {
-      const offerRes = await ddb.send(new GetCommand({ TableName: OFFERS_TABLE, Key: { offerId } }));
-      const offer = offerRes.Item as Offer | undefined;
-      if (!offer) return notFound("Offer no longer available");
-      expectedPrice = offer.priceValue;
-      expectedCurrency = offer.priceCurrency;
-    }
-
-    if (
-      paidCapture.amount.value !== expectedPrice ||
-      paidCapture.amount.currency_code !== expectedCurrency
-    ) {
-      console.error("Amount mismatch", paidCapture.amount, expectedPrice, expectedCurrency);
-      return json(402, { message: "Payment amount mismatch" });
-    }
-
-    // 4. Save COMPLETED order with 30-day retention
-    const now = new Date();
-    const order: OrderRecord = {
-      orderId: capture.id,
-      offerId,
-      status: "COMPLETED",
-      amountValue: paidCapture.amount.value,
-      amountCurrency: paidCapture.amount.currency_code,
-      payerEmail: capture.payer?.email_address,
-      createdAt: existingOrder?.createdAt ?? now.toISOString(),
-      completedAt: now.toISOString(),
-      downloadCount: existingOrder?.downloadCount ?? 0,
-      ttl: Math.floor(now.getTime() / 1000) + ORDER_RETENTION_SECONDS,
-    };
-    await ddb.send(new PutCommand({ TableName: ORDERS_TABLE, Item: order }));
-
-    return json(200, {
-      orderId: capture.id,
-      downloadUrl: `${downloadBase}/download/${capture.id}`,
-    });
-  } catch (err) {
-    return serverError(err);
-  }
-};
+export const handler: APIGatewayProxyHandlerV2 = createHandler();

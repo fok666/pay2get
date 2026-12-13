@@ -13,25 +13,34 @@
     <p>Buy instant access to PDFs and other files via PayPal.</p>
   </header>
 
-  <main id="offers" class="offers-grid">
-    <p>Loading offers…</p>
+  <main>
+    <section id="offers" class="offers-grid">
+      <p>Loading offers…</p>
+    </section>
+
+    <section id="recent-downloads" class="recent-downloads hidden">
+      <h2>Your recent downloads</h2>
+      <ul id="recent-list" class="recent-list"></ul>
+    </section>
   </main>
 
-  <div id="modal" class="modal hidden">
+  <div id="modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
     <div class="modal-content">
-      <button id="modal-close" class="modal-close">&times;</button>
+      <button id="modal-close" class="modal-close" aria-label="Close">&times;</button>
       <h2 id="modal-title"></h2>
       <p id="modal-description"></p>
       <p id="modal-price" class="price"></p>
+      <p id="paypal-loading" class="muted hidden">Loading payment options…</p>
       <div id="paypal-button-container"></div>
       <div id="download-result" class="hidden">
-        <p>✅ Payment successful! Your download is ready:</p>
+        <p>Payment successful! Your download is ready:</p>
         <a id="download-link" class="button" target="_blank" rel="noopener">Download file</a>
       </div>
       <p id="payment-error" class="error hidden"></p>
     </div>
   </div>
 
+  <script src="/assets/pay2get-client.js"></script>
   <script src="/assets/app.js"></script>
 </body>
 </html>

@@ -4,20 +4,41 @@ import { ddb, OFFERS_TABLE } from "../common/ddb";
 import { json, serverError } from "../common/http";
 import { toPublicOffer, type Offer } from "../common/types";
 
-export const handler: APIGatewayProxyHandlerV2 = async () => {
-  try {
-    // Small catalog PoC: a full scan with a filter is fine. For scale, switch to a
-    // GSI on `active` with a Query.
-    const res = await ddb.send(
-      new ScanCommand({
-        TableName: OFFERS_TABLE,
-        FilterExpression: "active = :active",
-        ExpressionAttributeValues: { ":active": true },
-      })
-    );
-    const offers = (res.Items ?? []) as Offer[];
-    return json(200, { offers: offers.map(toPublicOffer) });
-  } catch (err) {
-    return serverError(err);
-  }
-};
+export interface OffersListDeps {
+  ddbClient?: Pick<typeof ddb, "send">;
+  offersTable?: string;
+}
+
+export function createHandler(deps: OffersListDeps = {}): APIGatewayProxyHandlerV2 {
+  const client = deps.ddbClient ?? ddb;
+
+  return async () => {
+    try {
+      const tableName = deps.offersTable ?? OFFERS_TABLE;
+      const offers: Offer[] = [];
+      let exclusiveStartKey: Record<string, unknown> | undefined;
+
+      do {
+        const res = await client.send(
+          new ScanCommand({
+            TableName: tableName,
+            FilterExpression: "active = :active",
+            ExpressionAttributeValues: { ":active": true },
+            ExclusiveStartKey: exclusiveStartKey,
+          })
+        );
+        if (res.Items) {
+          offers.push(...(res.Items as Offer[]));
+        }
+        exclusiveStartKey = res.LastEvaluatedKey as Record<string, unknown> | undefined;
+      } while (exclusiveStartKey);
+
+      offers.sort((a, b) => (b.createdAt ?? "").localeCompare(a.createdAt ?? ""));
+      return json(200, { offers: offers.map(toPublicOffer) });
+    } catch (err) {
+      return serverError(err);
+    }
+  };
+}
+
+export const handler: APIGatewayProxyHandlerV2 = createHandler();

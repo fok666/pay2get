@@ -1,16 +1,34 @@
 import type { APIGatewayProxyResultV2 } from "aws-lambda";
 
-const CORS_HEADERS = {
-  "Access-Control-Allow-Origin": process.env.ALLOWED_ORIGIN ?? "*",
-  "Access-Control-Allow-Headers": "Content-Type,Authorization",
-  "Access-Control-Allow-Methods": "GET,POST,PUT,DELETE,OPTIONS",
-};
+function corsHeaders(): Record<string, string> {
+  if (!process.env.ALLOWED_ORIGIN) {
+    return {};
+  }
+  return {
+    "Access-Control-Allow-Origin": process.env.ALLOWED_ORIGIN,
+    "Access-Control-Allow-Headers": "Content-Type,Authorization",
+    "Access-Control-Allow-Methods": "GET,POST,PUT,DELETE,OPTIONS",
+  };
+}
 
-export function json(statusCode: number, body: unknown): APIGatewayProxyResultV2 {
+export function json(
+  statusCode: number,
+  body: unknown,
+  extraHeaders: Record<string, string> = {}
+): APIGatewayProxyResultV2 {
   return {
     statusCode,
-    headers: { "Content-Type": "application/json", ...CORS_HEADERS },
+    headers: { "Content-Type": "application/json", ...corsHeaders(), ...extraHeaders },
     body: JSON.stringify(body),
+  };
+}
+
+export function noContent(): APIGatewayProxyResultV2 {
+  const cors = corsHeaders();
+  return {
+    statusCode: 204,
+    ...(Object.keys(cors).length > 0 ? { headers: cors } : {}),
+    body: "",
   };
 }
 
@@ -25,8 +43,11 @@ export function parseJsonBody<T = Record<string, unknown>>(
     return { ok: true, data: {} as T };
   }
   try {
-    const data = JSON.parse(rawBody) as T;
-    return { ok: true, data };
+    const data: unknown = JSON.parse(rawBody);
+    if (data === null || typeof data !== "object" || Array.isArray(data)) {
+      return { ok: false, response: badRequest("Request body must be a JSON object") };
+    }
+    return { ok: true, data: data as T };
   } catch {
     return { ok: false, response: badRequest("Invalid JSON in request body") };
   }
@@ -40,4 +61,3 @@ export function serverError(err: unknown): APIGatewayProxyResultV2 {
   console.error(err);
   return json(500, { message: "Internal server error" });
 }
-
