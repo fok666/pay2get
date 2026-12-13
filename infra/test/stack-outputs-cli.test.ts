@@ -86,4 +86,12 @@ describe("PayToDownloadStack order event outputs and CLI context", () => {
     assert.strictEqual(env.EVENT_SOURCE, "pay2get.orders");
     assert.strictEqual(env.INCLUDE_PAYER_EMAIL_IN_EVENTS, "false");
   });
+
+  test("CLI context includePayerEmailInEvents=false keeps payerEmail opted out", () => {
+    // GIVEN an explicit "false" context value
+    const template = synthFromContext({ includePayerEmailInEvents: "false" });
+
+    // THEN the publisher env carries "false", not mere key presence
+    assert.strictEqual(publisherEnv(template).INCLUDE_PAYER_EMAIL_IN_EVENTS, "false");
+  });
 });
