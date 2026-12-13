@@ -532,6 +532,7 @@ describe("order-events-publisher", () => {
       (r) => r.errorCode === "MalformedDetail" && r.sequenceNumber === "seq-1"
     );
     assert.ok(malformedLog, "Expected structured log with errorCode MalformedDetail for seq-1");
+    assert.strictEqual(malformedLog.orderId, "PP_ORDER_1");
     assertLogsOmitSensitiveFields(logged, serializedLogs(), [
       "content/secret.zip",
       "https://dl.example/secret",

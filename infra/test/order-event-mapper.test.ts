@@ -388,4 +388,25 @@ describe("order-event-mapper", () => {
       }
     }
   });
+
+  test("trims whitespace-padded orderId, offerId, stage, and completedAt in Detail", () => {
+    // GIVEN padded values
+    const result = mapOrderRecordToEventEntry(
+      makeCompletedOrder({
+        orderId: "  PP_ORDER_12345  ",
+        offerId: "  off-10  ",
+        completedAt: "  2026-12-13T10:00:00.000Z  ",
+      }),
+      { stage: "  prod  ", eventBusName: "orders-bus", includePayerEmailInEvents: false }
+    );
+
+    // THEN the Detail carries trimmed values
+    assert.strictEqual(result.ok, true);
+    if (!result.ok) return;
+    const detail = JSON.parse(result.entry.Detail) as Record<string, unknown>;
+    assert.strictEqual(detail.orderId, "PP_ORDER_12345");
+    assert.strictEqual(detail.offerId, "off-10");
+    assert.strictEqual(detail.stage, "prod");
+    assert.strictEqual(detail.completedAt, "2026-12-13T10:00:00.000Z");
+  });
 });
