@@ -9,12 +9,15 @@ import * as cloudfront from "aws-cdk-lib/aws-cloudfront";
 import * as origins from "aws-cdk-lib/aws-cloudfront-origins";
 import * as cognito from "aws-cdk-lib/aws-cognito";
 import * as ddb from "aws-cdk-lib/aws-dynamodb";
+import * as events from "aws-cdk-lib/aws-events";
 import * as lambda from "aws-cdk-lib/aws-lambda";
+import * as lambdaEventSources from "aws-cdk-lib/aws-lambda-event-sources";
 import * as lambdaNode from "aws-cdk-lib/aws-lambda-nodejs";
 import * as logs from "aws-cdk-lib/aws-logs";
 import * as s3 from "aws-cdk-lib/aws-s3";
 import * as s3deploy from "aws-cdk-lib/aws-s3-deployment";
 import * as secretsmanager from "aws-cdk-lib/aws-secretsmanager";
+import * as sqs from "aws-cdk-lib/aws-sqs";
 
 const LAMBDA_DIR = path.join(__dirname, "..", "lambda");
 const DEFAULT_FRONTEND_DIR = path.join(__dirname, "..", "..", "frontend");
@@ -60,6 +63,14 @@ export interface PayToDownloadProps {
     readonly domainName: string;
     readonly certificate: acm.ICertificate;
   };
+  /** Optional external EventBridge bus construct override; takes precedence over eventBusName. */
+  readonly eventBus?: events.IEventBus;
+  /** Optional existing EventBridge bus name override. Creates a dedicated bus when omitted or blank. */
+  readonly eventBusName?: string;
+  /** Optional EventBridge Source override. Defaults to "pay2get.orders" when omitted or blank. */
+  readonly eventSource?: string;
+  /** Opt-in to include buyer payerEmail in OrderCompleted event Detail payloads. Defaults to false. */
+  readonly includePayerEmailInEvents?: boolean;
 }
 
 export class PayToDownload extends Construct {
@@ -76,6 +87,8 @@ export class PayToDownload extends Construct {
   public readonly publicApiBaseUrl: string;
   public readonly siteUrl?: string;
   public readonly adminUrl?: string;
+  public readonly eventBus: events.IEventBus;
+  public readonly orderEventsDlq: sqs.Queue;
 
   constructor(scope: Construct, id: string, props: PayToDownloadProps = {}) {
     super(scope, id);
@@ -108,6 +121,7 @@ export class PayToDownload extends Construct {
       removalPolicy,
       timeToLiveAttribute: "ttl",
       pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true },
+      stream: ddb.StreamViewType.NEW_AND_OLD_IMAGES,
     });
 
     // ---------------------------------------------------------------------
@@ -416,6 +430,66 @@ export class PayToDownload extends Construct {
       logGroup: logGroupFor("AdminUploadUrlFn"),
     });
     this.contentBucket.grantPut(adminUploadUrlFn);
+
+    // ---------------------------------------------------------------------
+    // Order events outbox — EventBridge bus + DynamoDB Streams publisher
+    // ---------------------------------------------------------------------
+    const trimmedEventBusName = props.eventBusName?.trim();
+    if (props.eventBus) {
+      this.eventBus = props.eventBus;
+    } else if (trimmedEventBusName) {
+      this.eventBus = events.EventBus.fromEventBusName(
+        this,
+        "OrderEventsBus",
+        trimmedEventBusName
+      );
+    } else {
+      this.eventBus = new events.EventBus(this, "OrderEventsBus");
+    }
+
+    this.orderEventsDlq = new sqs.Queue(this, "OrderEventsDlq", {
+      encryption: sqs.QueueEncryption.SQS_MANAGED,
+      enforceSSL: true,
+      retentionPeriod: cdk.Duration.days(14),
+      removalPolicy,
+    });
+
+    const eventSource = props.eventSource?.trim() || "pay2get.orders";
+    const includePayerEmailInEvents = props.includePayerEmailInEvents === true;
+
+    const orderEventsPublisherFn = new lambdaNode.NodejsFunction(this, "OrderEventsPublisherFn", {
+      ...nodeJsFnDefaults,
+      entry: path.join(LAMBDA_DIR, "order-events-publisher", "index.ts"),
+      environment: {
+        ...baseEnv,
+        EVENT_BUS_NAME: this.eventBus.eventBusName,
+        STAGE: stage,
+        EVENT_SOURCE: eventSource,
+        INCLUDE_PAYER_EMAIL_IN_EVENTS: String(includePayerEmailInEvents),
+      },
+      logGroup: logGroupFor("OrderEventsPublisherFn"),
+    });
+    this.eventBus.grantPutEventsTo(orderEventsPublisherFn);
+
+    orderEventsPublisherFn.addEventSource(
+      new lambdaEventSources.DynamoEventSource(this.ordersTable, {
+        startingPosition: lambda.StartingPosition.TRIM_HORIZON,
+        batchSize: 100,
+        bisectBatchOnError: true,
+        retryAttempts: 5,
+        reportBatchItemFailures: true,
+        onFailure: new lambdaEventSources.SqsDlq(this.orderEventsDlq),
+        filters: [
+          lambda.FilterCriteria.filter({
+            eventName: lambda.FilterRule.isEqual("MODIFY"),
+            dynamodb: {
+              OldImage: { status: { S: lambda.FilterRule.isEqual("CREATED") } },
+              NewImage: { status: { S: lambda.FilterRule.isEqual("COMPLETED") } },
+            },
+          }),
+        ],
+      })
+    );
 
     // ---------------------------------------------------------------------
     // HTTP API — canonical /api/* routes + stage throttling

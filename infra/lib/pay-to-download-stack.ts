@@ -27,5 +27,8 @@ export class PayToDownloadStack extends cdk.Stack {
     new cdk.CfnOutput(this, "CognitoUserPoolId", { value: this.app.userPool.userPoolId });
     new cdk.CfnOutput(this, "CognitoClientId", { value: this.app.userPoolClient.userPoolClientId });
     new cdk.CfnOutput(this, "CognitoDomain", { value: this.app.userPoolDomain.baseUrl() });
+    new cdk.CfnOutput(this, "EventBusName", { value: this.app.eventBus.eventBusName });
+    new cdk.CfnOutput(this, "EventBusArn", { value: this.app.eventBus.eventBusArn });
+    new cdk.CfnOutput(this, "OrderEventsDlqUrl", { value: this.app.orderEventsDlq.queueUrl });
   }
 }
