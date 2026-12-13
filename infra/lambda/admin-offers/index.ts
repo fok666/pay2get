@@ -2,138 +2,199 @@ import type { APIGatewayProxyHandlerV2 } from "aws-lambda";
 import { randomUUID } from "node:crypto";
 import { DeleteCommand, GetCommand, PutCommand, ScanCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import { ddb, OFFERS_TABLE } from "../common/ddb";
-import { badRequest, json, notFound, parseJsonBody, serverError } from "../common/http";
+import { badRequest, json, noContent, notFound, parseJsonBody, serverError } from "../common/http";
+import { normalizeCurrency, normalizePrice, validateS3Key } from "../common/money";
 import type { Offer } from "../common/types";
 
-const PRICE_REGEX = /^\d+(\.\d{1,2})?$/;
-const CURRENCY_REGEX = /^[A-Z]{3}$/;
-
-function validateOfferInput(input: {
-  priceValue?: unknown;
-  priceCurrency?: unknown;
-  s3Key?: unknown;
-}): string | null {
-  if (input.priceValue !== undefined) {
-    const val = String(input.priceValue).trim();
-    if (!PRICE_REGEX.test(val) || Number(val) <= 0) {
-      return "priceValue must be a positive number with at most 2 decimal places (e.g. '9.99')";
-    }
-  }
-  if (input.priceCurrency !== undefined) {
-    const cur = String(input.priceCurrency).trim().toUpperCase();
-    if (!CURRENCY_REGEX.test(cur)) {
-      return "priceCurrency must be a 3-letter uppercase ISO currency code (e.g. 'USD')";
-    }
-  }
-  if (input.s3Key !== undefined) {
-    const key = String(input.s3Key).trim();
-    if (!key || !key.startsWith("content/")) {
-      return "s3Key must be a valid path starting with 'content/'";
-    }
-  }
-  return null;
+export interface AdminOffersDeps {
+  ddbClient?: Pick<typeof ddb, "send">;
+  offersTable?: string;
+  uuidFn?: () => string;
+  nowFn?: () => number;
 }
 
-// All routes here sit behind the API Gateway Cognito authorizer (see CDK stack),
-// so no additional auth check is needed inside the handler.
-export const handler: APIGatewayProxyHandlerV2 = async (event) => {
-  try {
-    const method = event.requestContext.http.method;
-    const offerId = event.pathParameters?.offerId;
+// All routes here sit behind the API Gateway Cognito authorizer (see CDK construct).
+export function createHandler(deps: AdminOffersDeps = {}): APIGatewayProxyHandlerV2 {
+  const client = deps.ddbClient ?? ddb;
+  const uuidFn = deps.uuidFn ?? randomUUID;
+  const nowFn = deps.nowFn ?? (() => Date.now());
 
-    if (method === "GET" && !offerId) {
-      const res = await ddb.send(new ScanCommand({ TableName: OFFERS_TABLE }));
-      return json(200, { offers: res.Items ?? [] });
-    }
+  return async (event) => {
+    try {
+      const tableName = deps.offersTable ?? OFFERS_TABLE;
+      const method = event.requestContext.http.method;
+      const offerId = event.pathParameters?.offerId;
 
-    if (method === "GET" && offerId) {
-      const res = await ddb.send(new GetCommand({ TableName: OFFERS_TABLE, Key: { offerId } }));
-      if (!res.Item) return notFound();
-      return json(200, res.Item);
-    }
+      if (method === "GET" && !offerId) {
+        const offers: Offer[] = [];
+        let exclusiveStartKey: Record<string, unknown> | undefined;
+        do {
+          const res = await client.send(
+            new ScanCommand({ TableName: tableName, ExclusiveStartKey: exclusiveStartKey })
+          );
+          if (res.Items) offers.push(...(res.Items as Offer[]));
+          exclusiveStartKey = res.LastEvaluatedKey as Record<string, unknown> | undefined;
+        } while (exclusiveStartKey);
 
-    if (method === "POST") {
-      const parseResult = parseJsonBody<Record<string, unknown>>(event.body);
-      if (!parseResult.ok) return parseResult.response;
-      const body = parseResult.data;
-
-      const { title, description, priceValue, priceCurrency, s3Key } = body;
-      if (!title || priceValue === undefined || !priceCurrency || !s3Key) {
-        return badRequest("title, priceValue, priceCurrency and s3Key are required");
+        offers.sort((a, b) => (b.createdAt ?? "").localeCompare(a.createdAt ?? ""));
+        return json(200, { offers });
       }
 
-      const validationError = validateOfferInput({ priceValue, priceCurrency, s3Key });
-      if (validationError) return badRequest(validationError);
+      if (method === "GET" && offerId) {
+        const res = await client.send(new GetCommand({ TableName: tableName, Key: { offerId } }));
+        if (!res.Item) return notFound();
+        return json(200, res.Item);
+      }
 
-      const now = new Date().toISOString();
-      const offer: Offer = {
-        offerId: randomUUID(),
-        title: String(title).trim(),
-        description: description ? String(description).trim() : "",
-        priceValue: String(priceValue).trim(),
-        priceCurrency: String(priceCurrency).trim().toUpperCase(),
-        s3Key: String(s3Key).trim(),
-        active: body.active !== false,
-        createdAt: now,
-        updatedAt: now,
-      };
-      await ddb.send(new PutCommand({ TableName: OFFERS_TABLE, Item: offer }));
-      return json(201, offer);
-    }
+      if (method === "POST") {
+        const parseResult = parseJsonBody<Record<string, unknown>>(event.body);
+        if (!parseResult.ok) return parseResult.response;
+        const body = parseResult.data;
 
-    if (method === "PUT" && offerId) {
-      const parseResult = parseJsonBody<Record<string, unknown>>(event.body);
-      if (!parseResult.ok) return parseResult.response;
-      const body = parseResult.data;
-
-      const validationError = validateOfferInput(body);
-      if (validationError) return badRequest(validationError);
-
-      const allowed = ["title", "description", "priceValue", "priceCurrency", "s3Key", "active"] as const;
-      const sets: string[] = [];
-      const values: Record<string, unknown> = {};
-      const names: Record<string, string> = {};
-      for (const field of allowed) {
-        if (body[field] === undefined) continue;
-        sets.push(`#${field} = :${field}`);
-        names[`#${field}`] = field;
-        if (field === "priceValue") {
-          values[`:${field}`] = String(body[field]).trim();
-        } else if (field === "priceCurrency") {
-          values[`:${field}`] = String(body[field]).trim().toUpperCase();
-        } else if (field === "title" || field === "s3Key") {
-          values[`:${field}`] = String(body[field]).trim();
-        } else {
-          values[`:${field}`] = body[field];
+        if (typeof body.title !== "string" || body.title.trim().length === 0) {
+          return badRequest("title must be a non-empty string");
         }
+        if (body.description !== undefined && typeof body.description !== "string") {
+          return badRequest("description must be a string");
+        }
+        if (body.active !== undefined && typeof body.active !== "boolean") {
+          return badRequest("active must be a boolean");
+        }
+
+        const currencyRes = normalizeCurrency(body.priceCurrency);
+        if (!currencyRes.ok) return badRequest(currencyRes.error);
+
+        const priceRes = normalizePrice(body.priceValue, currencyRes.value);
+        if (!priceRes.ok) return badRequest(priceRes.error);
+
+        const s3KeyRes = validateS3Key(body.s3Key);
+        if (!s3KeyRes.ok) return badRequest(s3KeyRes.error);
+
+        const now = new Date(nowFn()).toISOString();
+        const offer: Offer = {
+          offerId: uuidFn(),
+          title: body.title.trim(),
+          description: typeof body.description === "string" ? body.description.trim() : "",
+          priceValue: priceRes.value,
+          priceCurrency: currencyRes.value,
+          s3Key: s3KeyRes.value,
+          active: body.active !== false,
+          createdAt: now,
+          updatedAt: now,
+        };
+        await client.send(new PutCommand({ TableName: tableName, Item: offer }));
+        return json(201, offer);
       }
-      if (sets.length === 0) return badRequest("No updatable fields provided");
-      sets.push("#updatedAt = :updatedAt");
-      names["#updatedAt"] = "updatedAt";
-      values[":updatedAt"] = new Date().toISOString();
 
-      await ddb.send(
-        new UpdateCommand({
-          TableName: OFFERS_TABLE,
-          Key: { offerId },
-          UpdateExpression: `SET ${sets.join(", ")}`,
-          ExpressionAttributeNames: names,
-          ExpressionAttributeValues: values,
-          ConditionExpression: "attribute_exists(offerId)",
-        })
-      );
-      const res = await ddb.send(new GetCommand({ TableName: OFFERS_TABLE, Key: { offerId } }));
-      return json(200, res.Item);
+      if (method === "PUT" && offerId) {
+        const parseResult = parseJsonBody<Record<string, unknown>>(event.body);
+        if (!parseResult.ok) return parseResult.response;
+        const body = parseResult.data;
+
+        const sets: string[] = [];
+        const values: Record<string, unknown> = {};
+        const names: Record<string, string> = {};
+
+        if (body.title !== undefined) {
+          if (typeof body.title !== "string" || body.title.trim().length === 0) {
+            return badRequest("title must be a non-empty string");
+          }
+          sets.push("#title = :title");
+          names["#title"] = "title";
+          values[":title"] = body.title.trim();
+        }
+
+        if (body.description !== undefined) {
+          if (typeof body.description !== "string") {
+            return badRequest("description must be a string");
+          }
+          sets.push("#description = :description");
+          names["#description"] = "description";
+          values[":description"] = body.description.trim();
+        }
+
+        if (body.active !== undefined) {
+          if (typeof body.active !== "boolean") {
+            return badRequest("active must be a boolean");
+          }
+          sets.push("#active = :active");
+          names["#active"] = "active";
+          values[":active"] = body.active;
+        }
+
+        if (body.s3Key !== undefined) {
+          const s3KeyRes = validateS3Key(body.s3Key);
+          if (!s3KeyRes.ok) return badRequest(s3KeyRes.error);
+          sets.push("#s3Key = :s3Key");
+          names["#s3Key"] = "s3Key";
+          values[":s3Key"] = s3KeyRes.value;
+        }
+
+        let targetCurrency: string | undefined;
+        if (body.priceCurrency !== undefined) {
+          const currencyRes = normalizeCurrency(body.priceCurrency);
+          if (!currencyRes.ok) return badRequest(currencyRes.error);
+          targetCurrency = currencyRes.value;
+          sets.push("#priceCurrency = :priceCurrency");
+          names["#priceCurrency"] = "priceCurrency";
+          values[":priceCurrency"] = targetCurrency;
+        }
+
+        if (body.priceValue !== undefined) {
+          if (!targetCurrency) {
+            const existingRes = await client.send(
+              new GetCommand({ TableName: tableName, Key: { offerId } })
+            );
+            const existing = existingRes.Item as Offer | undefined;
+            if (!existing) return notFound("Offer not found");
+            targetCurrency = existing.priceCurrency;
+          }
+          const priceRes = normalizePrice(body.priceValue, targetCurrency);
+          if (!priceRes.ok) return badRequest(priceRes.error);
+          sets.push("#priceValue = :priceValue");
+          names["#priceValue"] = "priceValue";
+          values[":priceValue"] = priceRes.value;
+        }
+
+        if (sets.length === 0) return badRequest("No updatable fields provided");
+
+        sets.push("#updatedAt = :updatedAt");
+        names["#updatedAt"] = "updatedAt";
+        values[":updatedAt"] = new Date(nowFn()).toISOString();
+
+        const updateRes = await client.send(
+          new UpdateCommand({
+            TableName: tableName,
+            Key: { offerId },
+            UpdateExpression: `SET ${sets.join(", ")}`,
+            ExpressionAttributeNames: names,
+            ExpressionAttributeValues: values,
+            ConditionExpression: "attribute_exists(offerId)",
+            ReturnValues: "ALL_NEW",
+          })
+        );
+        return json(200, updateRes.Attributes);
+      }
+
+      if (method === "DELETE" && offerId) {
+        await client.send(
+          new DeleteCommand({
+            TableName: tableName,
+            Key: { offerId },
+            ConditionExpression: "attribute_exists(offerId)",
+          })
+        );
+        return noContent();
+      }
+
+      return badRequest("Unsupported route");
+    } catch (err: unknown) {
+      if ((err as { name?: string })?.name === "ConditionalCheckFailedException") {
+        return notFound("Offer not found");
+      }
+      return serverError(err);
     }
+  };
+}
 
-    if (method === "DELETE" && offerId) {
-      await ddb.send(new DeleteCommand({ TableName: OFFERS_TABLE, Key: { offerId } }));
-      return json(204, {});
-    }
-
-    return badRequest("Unsupported route");
-  } catch (err: any) {
-    if (err?.name === "ConditionalCheckFailedException") return notFound("Offer not found");
-    return serverError(err);
-  }
-};
+export const handler: APIGatewayProxyHandlerV2 = createHandler();

@@ -20,7 +20,9 @@ export function toPublicOffer(offer: Offer): PublicOffer {
 export interface OrderRecord {
   orderId: string;
   offerId: string;
-  status: "CREATED" | "COMPLETED" | "FAILED";
+  offerTitle?: string;
+  s3Key?: string;
+  status: "CREATED" | "COMPLETED";
   amountValue: string;
   amountCurrency: string;
   payerEmail?: string;

@@ -10,13 +10,15 @@
 <body>
   <div class="admin-wrap">
     <header class="site-header" style="text-align:left; padding-left:0;">
+      <a href="/" class="nav-link">&larr; Back to storefront</a>
       <h1>Admin — Offers</h1>
       <p id="auth-status">Checking session…</p>
-      <button id="signout-btn" class="button hidden">Sign out</button>
+      <button id="signout-btn" class="button hidden" type="button">Sign out</button>
     </header>
 
     <section id="admin-app" class="hidden">
       <h2>Create / edit offer</h2>
+      <p id="form-error" class="error hidden"></p>
       <form id="offer-form" class="admin-form">
         <input type="hidden" id="offerId" />
         <input type="text" id="title" placeholder="Title" required />
@@ -24,13 +26,13 @@
         <input type="text" id="priceValue" placeholder="Price (e.g. 9.99)" required />
         <input type="text" id="priceCurrency" placeholder="Currency (e.g. USD)" value="USD" required />
         <div>
-          <label>Content file (PDF etc.): <input type="file" id="file-input" /></label>
+          <label>Content file (PDF, ZIP, etc.): <input type="file" id="file-input" /></label>
           <p id="upload-status" class="hidden"></p>
         </div>
         <input type="hidden" id="s3Key" />
         <label><input type="checkbox" id="active" checked /> Active</label>
         <div>
-          <button type="submit" class="button">Save offer</button>
+          <button type="submit" id="save-offer-btn" class="button">Save offer</button>
           <button type="button" id="reset-form" class="button" style="background:#334155;color:#e2e8f0;">Clear</button>
         </div>
       </form>
