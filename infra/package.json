@@ -17,7 +17,7 @@
     "@types/aws-lambda": "^8.10.145",
     "@types/node": "^20.14.9",
     "aws-cdk": "^2.160.0",
-    "esbuild": "^0.23.1",
+    "esbuild": "^0.28.1",
     "ts-node": "^10.9.2",
     "tsx": "^4.19.0",
     "typescript": "~5.5.4"
@@ -29,7 +29,7 @@
     "@aws-sdk/client-secrets-manager": "^3.632.0",
     "@aws-sdk/lib-dynamodb": "^3.632.0",
     "@aws-sdk/s3-request-presigner": "^3.632.0",
-    "aws-cdk-lib": "^2.160.0",
+    "aws-cdk-lib": "^2.279.0",
     "constructs": "^10.3.0",
     "source-map-support": "^0.5.21"
   }
